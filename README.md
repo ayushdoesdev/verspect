@@ -232,7 +232,7 @@ docker compose up --build -d
 The development Compose configuration starts PostgreSQL, Redis, FastAPI, the Celery worker, Celery Beat, the Next.js development server, and Mailhog. The backend command applies Alembic migrations before starting the API. To apply migrations manually or after a schema update:
 
 ```bash
-docker compose exec backend alembic upgrade head
+docker compose exec backend alembic upgrade head 
 ```
 
 | Service | Local address |
