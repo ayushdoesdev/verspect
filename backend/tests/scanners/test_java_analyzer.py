@@ -119,3 +119,142 @@ def test_gradle_parser_ignores_nonliteral_and_multiline_declarations() -> None:
     assert [dependency.package_name for dependency in dependencies] == [
         "com.example:literal",
     ]
+
+
+def test_parse_version_catalog_resolves_inline_and_ref_versions() -> None:
+    toml_content = """
+    [versions]
+    core = "1.12.0"
+    junit = "5.10.2"
+
+    [libraries]
+    androidx-core = { module = "androidx.core:core-ktx", version.ref = "core" }
+    groovy-core = { group = "org.codehaus.groovy", name = "groovy", version = "3.0.5" }
+    shorthand = "com.example:shorthand:2.0.0"
+    unresolved-ref = { module = "com.example:unresolved", version.ref = "missing" }
+    complex-version = { module = "com.example:complex", version = { strictly = "1.0" } }
+    no-version = { module = "com.example:no-version" }
+    """
+    catalog = JavaAnalyzer._parse_version_catalog(toml_content)
+
+    assert catalog["androidx.core"] == ("androidx.core:core-ktx", "1.12.0")
+    assert catalog["androidx-core"] == ("androidx.core:core-ktx", "1.12.0")
+    assert catalog["groovy.core"] == ("org.codehaus.groovy:groovy", "3.0.5")
+    assert catalog["groovyCore"] == ("org.codehaus.groovy:groovy", "3.0.5")
+    assert catalog["shorthand"] == ("com.example:shorthand", "2.0.0")
+    assert catalog["unresolved.ref"] == ("com.example:unresolved", None)
+    assert catalog["complex.version"] == ("com.example:complex", None)
+    assert catalog["no.version"] == ("com.example:no-version", None)
+
+
+def test_parse_gradle_resolves_catalog_aliases_and_supported_configurations() -> None:
+    catalog = {
+        "androidx.core": ("androidx.core:core-ktx", "1.12.0"),
+        "retrofit": ("com.squareup.retrofit2:retrofit", "2.9.0"),
+        "junit.jupiter": ("org.junit.jupiter:junit-jupiter", "5.10.2"),
+        "lombok": ("org.projectlombok:lombok", "1.18.30"),
+        "unresolved.ver": ("com.example:unresolved-ver", None),
+    }
+
+    gradle_text = """
+    implementation(libs.androidx.core)
+    api libs.retrofit
+    testImplementation(libs.junit.jupiter)
+    compileOnly(libs.lombok)
+    implementation(libs.unresolved.ver)
+    implementation(libs.missing.lib)
+    implementation(libs.foo.bar.get())
+    implementation("com.google.guava:guava:33.2.1-jre")
+    """
+
+    dependencies = JavaAnalyzer._parse_gradle(gradle_text, catalog=catalog)
+    by_name = {dep.normalized_name: dep for dep in dependencies}
+
+    assert "androidx.core:core-ktx" in by_name
+    assert by_name["androidx.core:core-ktx"].version == "1.12.0"
+    assert by_name["androidx.core:core-ktx"].constraint == "==1.12.0"
+    assert by_name["androidx.core:core-ktx"].is_direct is True
+    assert by_name["androidx.core:core-ktx"].is_dev is False
+    assert by_name["androidx.core:core-ktx"].marker == "gradle_configuration=implementation"
+
+    assert "com.squareup.retrofit2:retrofit" in by_name
+    assert by_name["com.squareup.retrofit2:retrofit"].version == "2.9.0"
+    assert by_name["com.squareup.retrofit2:retrofit"].is_dev is False
+    assert by_name["com.squareup.retrofit2:retrofit"].marker == "gradle_configuration=api"
+
+    assert "org.junit.jupiter:junit-jupiter" in by_name
+    assert by_name["org.junit.jupiter:junit-jupiter"].version == "5.10.2"
+    assert by_name["org.junit.jupiter:junit-jupiter"].is_dev is True
+    assert by_name["org.junit.jupiter:junit-jupiter"].marker == "gradle_configuration=testImplementation"
+
+    assert "org.projectlombok:lombok" in by_name
+    assert by_name["org.projectlombok:lombok"].is_dev is False
+    assert by_name["org.projectlombok:lombok"].marker == "gradle_configuration=compileOnly"
+
+    assert "com.example:unresolved-ver" in by_name
+    assert by_name["com.example:unresolved-ver"].version is None
+    assert by_name["com.example:unresolved-ver"].constraint is None
+
+    # Literal dependency parsed alongside catalog aliases
+    assert "com.google.guava:guava" in by_name
+    assert by_name["com.google.guava:guava"].version == "33.2.1-jre"
+
+    # Unresolved/complex references are not emitted
+    assert len(dependencies) == 6
+
+
+def test_parse_dependencies_with_gradle_version_catalog(tmp_path: Path) -> None:
+    gradle_dir = tmp_path / "gradle"
+    gradle_dir.mkdir(parents=True, exist_ok=True)
+    catalog_file = gradle_dir / "libs.versions.toml"
+    catalog_file.write_text(
+        """
+        [versions]
+        core = "1.12.0"
+        junit = "5.10.2"
+
+        [libraries]
+        androidx-core = { module = "androidx.core:core-ktx", version.ref = "core" }
+        junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+        guava = { module = "com.google.guava:guava", version = "33.2.1-jre" }
+        unresolved = { module = "com.example:unresolved", version.ref = "nonexistent" }
+        """,
+        encoding="utf-8",
+    )
+
+    build_gradle = tmp_path / "build.gradle.kts"
+    build_gradle.write_text(
+        """
+        dependencies {
+            implementation(libs.androidx.core)
+            testImplementation(libs.junit.jupiter)
+            implementation(libs.guava)
+            implementation(libs.unresolved)
+            implementation(libs.unknown.library)
+            implementation("org.apache.commons:commons-lang3:3.14.0")
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    analyzer = JavaAnalyzer()
+    result = analyzer.parse_dependencies(tmp_path)
+    merged = {dep.normalized_name: dep for dep in result.merged_by_name()}
+
+    assert any(f.endswith("libs.versions.toml") for f in result.files_found)
+    assert any(f.endswith("build.gradle.kts") for f in result.files_found)
+
+    assert merged["androidx.core:core-ktx"].version == "1.12.0"
+    assert merged["androidx.core:core-ktx"].is_direct is True
+    assert merged["androidx.core:core-ktx"].is_dev is False
+
+    assert merged["org.junit.jupiter:junit-jupiter"].version == "5.10.2"
+    assert merged["org.junit.jupiter:junit-jupiter"].is_dev is True
+
+    assert merged["com.google.guava:guava"].version == "33.2.1-jre"
+    assert merged["org.apache.commons:commons-lang3"].version == "3.14.0"
+
+    assert merged["com.example:unresolved"].version is None
+    assert merged["com.example:unresolved"].constraint is None
+
+    assert "unknown.library" not in merged
