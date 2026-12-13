@@ -2,11 +2,12 @@
 
 Maven POMs are parsed as XML, including simple ``${property}`` substitution and
 versions inherited from ``dependencyManagement`` in the same POM. Gradle support
-is intentionally limited to single-line dependency declarations with literal
-``group:artifact:version`` strings or literal group/name/version map arguments.
-It does not evaluate variables, version catalogs, plugins, functions, or Gradle
-scripts. Java source analysis recognizes import statements only; it is not a
-Java AST and does not report method or class usage.
+includes single-line dependency declarations with literal ``group:artifact:version``
+strings or literal group/name/version map arguments, and simple Gradle version catalog
+(``gradle/libs.versions.toml``) alias references using static versions or
+``version.ref``. It does not evaluate variables, dynamic catalogs, plugins,
+functions, or Gradle scripts. Java source analysis recognizes import statements only;
+it is not a Java AST and does not report method or class usage.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional, Sequence
+
+import tomli
 
 from app.core.enums import UsageKind
 from app.scanners.analyzers.base import (
@@ -44,6 +47,9 @@ _GRADLE_MAP_RE = re.compile(
     r"group\s*(?:=|:)\s*[\"'](?P<group>[^\"']+)[\"']\s*,\s*"
     r"(?:name|module)\s*(?:=|:)\s*[\"'](?P<artifact>[^\"']+)[\"']\s*,\s*"
     r"version\s*(?:=|:)\s*[\"'](?P<version>[^\"']+)[\"']"
+)
+_GRADLE_CATALOG_RE = re.compile(
+    rf"^\s*(?P<configuration>{_GRADLE_CONFIGURATION})\s*(?:\(\s*|\s+)libs\.(?P<alias>[A-Za-z0-9_.-]+?)(?:\s*\)|\s*;|\s*\{{|\s*$)"
 )
 _JAVA_IMPORT_RE = re.compile(
     r"^\s*import\s+(?P<static>static\s+)?(?P<module>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\.\*)+)\s*;"
@@ -75,16 +81,20 @@ class JavaAnalyzer(LanguageAnalyzer):
         if not root.exists():
             return result
 
+        catalog = self._load_version_catalog(root)
+
         for path in self._walk(root):
-            if path.name not in {"pom.xml", "build.gradle", "build.gradle.kts"}:
+            if path.name not in {"pom.xml", "build.gradle", "build.gradle.kts", "libs.versions.toml"}:
                 continue
             rel = str(path.relative_to(root))
             result.files_found.append(rel)
+            if path.name == "libs.versions.toml":
+                continue
             try:
                 if path.name == "pom.xml":
                     dependencies, _project, _licenses = self._parse_pom(path)
                 else:
-                    dependencies = self._parse_gradle(read_text_auto(path))
+                    dependencies = self._parse_gradle(read_text_auto(path), catalog=catalog)
             except (OSError, ET.ParseError):
                 dependencies = []
             for dependency in dependencies:
@@ -334,10 +344,141 @@ class JavaAnalyzer(LanguageAnalyzer):
         return parsed
 
     @staticmethod
-    def _parse_gradle(text: str) -> list[ParsedDependency]:
+    def _alias_variants(alias: str) -> set[str]:
+        parts = re.split(r"[-_.]", alias)
+        expanded_parts: list[str] = []
+        for part in parts:
+            subparts = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z][a-z0-9]|\b)", part)
+            expanded_parts.extend(subparts if subparts else [part])
+        variants = {
+            alias,
+            alias.lower(),
+            ".".join(p.lower() for p in parts),
+            ".".join(p.lower() for p in expanded_parts),
+        }
+        if expanded_parts:
+            camel = expanded_parts[0].lower() + "".join(p.capitalize() for p in expanded_parts[1:])
+            variants.add(camel)
+        return variants
+
+    @classmethod
+    def _parse_version_catalog(
+        cls, text: str
+    ) -> dict[str, tuple[str, Optional[str]]]:
+        try:
+            data = tomli.loads(text)
+        except tomli.TOMLDecodeError:
+            return {}
+
+        versions: dict[str, str] = {}
+        for raw_key, value in (data.get("versions") or {}).items():
+            if isinstance(value, str) and value.strip() and "$" not in value:
+                v = value.strip()
+                versions[raw_key] = v
+                versions[raw_key.replace("-", ".").replace("_", ".")] = v
+
+        catalog: dict[str, tuple[str, Optional[str]]] = {}
+        for raw_alias, spec in (data.get("libraries") or {}).items():
+            coord: Optional[str] = None
+            version: Optional[str] = None
+
+            if isinstance(spec, str):
+                parts = spec.split(":")
+                if len(parts) == 3:
+                    coord = normalize_maven_name(f"{parts[0]}:{parts[1]}")
+                    v = parts[2].strip()
+                    if v and "$" not in v:
+                        version = v
+                elif len(parts) == 2:
+                    coord = normalize_maven_name(f"{parts[0]}:{parts[1]}")
+            elif isinstance(spec, dict):
+                if "module" in spec and isinstance(spec["module"], str) and ":" in spec["module"]:
+                    coord = normalize_maven_name(spec["module"].strip())
+                elif "group" in spec and ("name" in spec or "artifact" in spec):
+                    g = str(spec.get("group") or "").strip()
+                    a = str(spec.get("name") or spec.get("artifact") or "").strip()
+                    if g and a:
+                        coord = normalize_maven_name(f"{g}:{a}")
+
+                raw_ver: object = spec.get("version")
+                if isinstance(raw_ver, str) and raw_ver.strip() and "$" not in raw_ver:
+                    version = raw_ver.strip()
+                elif isinstance(raw_ver, dict) and "ref" in raw_ver:
+                    ref = raw_ver.get("ref")
+                    if isinstance(ref, str):
+                        version = versions.get(ref) or versions.get(
+                            ref.replace("-", ".").replace("_", ".")
+                        )
+                elif "version.ref" in spec:
+                    raw_ref: object = spec.get("version.ref")
+                    if isinstance(raw_ref, str):
+                        version = versions.get(raw_ref) or versions.get(
+                            raw_ref.replace("-", ".").replace("_", ".")
+                        )
+
+            if coord:
+                entry = (coord, version)
+                catalog[raw_alias] = entry
+                for variant in cls._alias_variants(raw_alias):
+                    catalog[variant] = entry
+
+        return catalog
+
+    @classmethod
+    def _load_version_catalog(cls, root: Path) -> dict[str, tuple[str, Optional[str]]]:
+        catalog: dict[str, tuple[str, Optional[str]]] = {}
+        default_catalog = root / "gradle" / "libs.versions.toml"
+        if default_catalog.is_file():
+            try:
+                return cls._parse_version_catalog(read_text_auto(default_catalog))
+            except (OSError, tomli.TOMLDecodeError):
+                return catalog
+
+        for path in cls._walk(root):
+            if path.name == "libs.versions.toml" or path.name.endswith(".versions.toml"):
+                try:
+                    text = read_text_auto(path)
+                    catalog.update(cls._parse_version_catalog(text))
+                except (OSError, tomli.TOMLDecodeError):
+                    continue
+        return catalog
+
+    @classmethod
+    def _parse_gradle(
+        cls,
+        text: str,
+        catalog: Optional[dict[str, tuple[str, Optional[str]]]] = None,
+    ) -> list[ParsedDependency]:
         dependencies: list[ParsedDependency] = []
         for raw_line in text.splitlines():
             line = raw_line.split("//", 1)[0]
+            if catalog:
+                cat_match = _GRADLE_CATALOG_RE.match(line)
+                if cat_match:
+                    alias = cat_match.group("alias")
+                    resolved = catalog.get(alias)
+                    if not resolved:
+                        for variant in cls._alias_variants(alias):
+                            if variant in catalog:
+                                resolved = catalog[variant]
+                                break
+                    if resolved:
+                        coordinate, version = resolved
+                        configuration = cat_match.group("configuration")
+                        dependencies.append(
+                            ParsedDependency(
+                                package_name=coordinate,
+                                normalized_name=coordinate,
+                                version=version,
+                                constraint=f"=={version}" if version else None,
+                                is_direct=True,
+                                is_dev=configuration.startswith("test"),
+                                marker=f"gradle_configuration={configuration}",
+                                ecosystem="Maven",
+                            )
+                        )
+                    continue
+
             match = _GRADLE_COORD_RE.match(line) or _GRADLE_MAP_RE.match(line)
             if not match:
                 continue

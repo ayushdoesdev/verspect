@@ -28,7 +28,7 @@ This document describes **implemented** scanners. If a capability is not listed,
 ## Java
 
 - Maven `pom.xml`
-- Gradle files: **literal** `group:name:version` coordinates only. Version catalogs and Groovy/Kotlin script evaluation are not executed.
+- Gradle files: literal `group:artifact:version` strings, group/name map arguments, and simple version catalog (`gradle/libs.versions.toml`) alias references (`libs.<alias>`) with static versions or `version.ref`. Groovy/Kotlin script evaluation, dynamic catalogs, plugins, and complex expressions are not executed.
 - Usage: `import` statements
 - Registry: Maven Central search
 - OSV: package name is `groupId:artifactId` (not PEP 503 hyphenated)
