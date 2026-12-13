@@ -6,6 +6,10 @@ Verspect is a GitHub-connected SaaS that answers: which dependencies you use, wh
 
 Connect repository → Scan → Inventory / graph / usage → Risk (OSV, license, health) → Analyze upgrade → Review impact → Generate patches (Team+) → Review diff → Confirm → Create GitHub PR.
 
+## Sorting dependencies
+
+The **Dependencies** page starts in descending risk order. Use **Sort by** to find packages by name (A–Z), see the most used packages first, or review the lowest health scores first. Sorting applies to all matching packages across pages. Changing the order returns you to page one and keeps your search and status filter.
+
 ## What is deterministic
 
 - Manifest and lockfile parsing for supported ecosystems

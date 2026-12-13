@@ -21,11 +21,21 @@ import { Button } from "@/components/ui/button";
 import { NavLink } from "@/components/navigation/nav-link";
 import { Boxes } from "lucide-react";
 
+const SORT_OPTIONS = {
+  risk_score: { label: "Risk (default)", order: "desc" },
+  package_name: { label: "Package name (A–Z)", order: "asc" },
+  usage_count: { label: "Most used", order: "desc" },
+  health_score: { label: "Lowest health", order: "asc" },
+} as const;
+
+type SortBy = keyof typeof SORT_OPTIONS;
+
 export default function DependenciesPage() {
   const router = useNavRouter();
   const auth = useRequireAuth();
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<string>("");
+  const [sortBy, setSortBy] = useState<SortBy>("risk_score");
   const [page, setPage] = useState(1);
 
   useEffect(() => {
@@ -36,15 +46,15 @@ export default function DependenciesPage() {
   const params = new URLSearchParams({
     page: String(page),
     page_size: "50",
-    sort_by: "risk_score",
-    sort_order: "desc",
+    sort_by: sortBy,
+    sort_order: SORT_OPTIONS[sortBy].order,
   });
   if (q) params.set("search", q);
   if (filter === "outdated") params.set("is_outdated", "true");
   if (filter === "vulnerable") params.set("has_vulnerabilities", "true");
 
   const deps = useQuery({
-    queryKey: ["dependencies", q, filter, page],
+    queryKey: ["dependencies", q, filter, page, sortBy],
     queryFn: () => api.dependencies(`?${params.toString()}`),
     enabled: auth.isAuthenticated,
     placeholderData: keepPreviousData,
@@ -63,6 +73,25 @@ export default function DependenciesPage() {
       <PageHeader
         title="Dependencies"
         description="All packages across watched repositories."
+        actions={
+          <label className="flex items-center gap-2 text-sm text-muted-foreground">
+            Sort by
+            <select
+              value={sortBy}
+              onChange={(event) => {
+                setSortBy(event.target.value as SortBy);
+                setPage(1);
+              }}
+              className="h-10 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {Object.entries(SORT_OPTIONS).map(([field, { label }]) => (
+                <option key={field} value={field}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+        }
       />
       <div className="mb-4 flex flex-col gap-3 sm:flex-row">
         <Input
